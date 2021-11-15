@@ -1,0 +1,243 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <math.h>
+
+/*
+Consider 2 problems we might have with a stream of data we can't store:
+
+    Count-Min: "roughly how many times have we seen X?"
+    HyperLogLog: "roughly how many DIFFERENT things have we seen?"
+
+    Both trade exactness for a small, fixed amount of memory, which is
+    what you want when the stream is billions of events long.
+
+    Everything leans on a decent 64 bit mixing function, so we start
+    with that. This is splitmix64: it takes sequential-looking inputs
+    and spreads them over the full range.
+*/
+uint64_t mix64(uint64_t x){
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+
+/*
+Count-Min sketch
+
+    A table of counters with `depth` rows and `width` columns. Each row
+    has its own hash function. To add an item, bump one counter in every
+    row. To ask for a count, look at those same counters and take the
+    smallest.
+
+    Collisions only ever ADD to a counter, never subtract, so every
+    counter is >= the true count. The minimum is the least inflated one,
+    which is why we take it. This means we can overestimate but never
+    underestimate.
+
+    For error eps (as a fraction of total items) with probability 1-delta:
+
+        width = ceil(e / eps)
+        depth = ceil(ln(1 / delta))
+*/
+typedef struct {
+    uint32_t* table;
+    size_t width;
+    size_t depth;
+    uint64_t total;
+} CountMin;
+
+CountMin* cm_new(size_t width, size_t depth){
+    CountMin* cm = malloc(sizeof(CountMin));
+    if (cm == NULL){return NULL;}
+
+    cm->table = calloc(width * depth, sizeof(uint32_t));
+    if (cm->table == NULL){
+        free(cm);
+        return NULL;
+    }
+
+    cm->width = width;
+    cm->depth = depth;
+    cm->total = 0;
+    return cm;
+}
+
+CountMin* cm_new_from_error(double eps, double delta){
+    return cm_new((size_t)ceil(2.718281828 / eps), (size_t)ceil(log(1.0 / delta)));
+}
+
+void cm_free(CountMin* cm){
+    free(cm->table);
+    free(cm);
+}
+
+// offset the key by the row index, such that we get a separate hash for each row
+size_t cm_index(CountMin* cm, uint64_t key, size_t row){
+    uint64_t h = mix64(key + (uint64_t)(row + 1) * 0x9E3779B97F4A7C15ULL);
+    return row * cm->width + (h % cm->width);
+}
+
+void cm_add(CountMin* cm, uint64_t key, uint32_t amnt){
+    for (size_t r = 0; r < cm->depth; r++){
+        cm->table[cm_index(cm, key, r)] += amnt;
+    }
+    cm->total += amnt;
+}
+
+uint32_t cm_estimate(CountMin* cm, uint64_t key){
+    uint32_t best = UINT32_MAX;
+
+    for (size_t r = 0; r < cm->depth; r++){
+        uint32_t c = cm->table[cm_index(cm, key, r)];
+        if (c < best){best = c;}
+    }
+
+    return best;
+}
+
+
+/*
+HyperLogLog
+
+    Hash every item to 64 random-looking bits. If we see a hash that
+    starts with k zero bits, that's a 1 in 2^k event, so having seen
+    one suggests we've looked at around 2^k distinct items.
+
+    One such observation is very noisy. So we split items over m = 2^p
+    registers (using the first p bits of the hash as the register index),
+    and each register remembers the longest run of leading zeros it has
+    seen in the REMAINING bits, plus one. Then we average them.
+
+        hash:    0101 | 0001 0110 ...
+                  ^^^^   ^^^
+                  index  two leading zeros, so rank = 3
+
+    A plain average is dragged around by outliers, so the estimate uses a
+    harmonic mean:
+
+        E = alpha * m^2 / sum(2^-M[j])
+
+    When most registers are still empty the estimate is poor, and we fall
+    back to "linear counting", which treats empty registers as empty
+    buckets in a hash table.
+*/
+typedef struct {
+    uint8_t* regs;
+    int p;
+    size_t m;
+} HLL;
+
+HLL* hll_new(int p){
+    if (p < 4 || p > 16){return NULL;}
+
+    HLL* h = malloc(sizeof(HLL));
+    if (h == NULL){return NULL;}
+
+    h->p = p;
+    h->m = (size_t)1 << p;
+    h->regs = calloc(h->m, sizeof(uint8_t));
+    if (h->regs == NULL){
+        free(h);
+        return NULL;
+    }
+
+    return h;
+}
+
+void hll_free(HLL* h){
+    free(h->regs);
+    free(h);
+}
+
+void hll_add(HLL* h, uint64_t key){
+    uint64_t hash = mix64(key);
+    size_t idx = hash >> (64 - h->p);
+    uint64_t rest = hash << h->p; // remove the bits used to index our register
+
+    int rank = 1;
+    while (rank <= 64 - h->p && !(rest & (1ULL << 63))){
+        rest <<= 1;
+        rank++;
+    }
+    // could use clz here, but for the sake of explaining this we'll just count them
+
+    if (rank > h->regs[idx]){h->regs[idx] = rank;}
+}
+
+double hll_estimate(HLL* h){
+    double m = (double)h->m;
+    double alpha = 0.7213 / (1.0 + 1.079 / m); // approximation, fine for m >= 128
+
+    double sum = 0;
+    size_t zeros = 0;
+
+    for (size_t i = 0; i < h->m; i++){
+        sum += ldexp(1.0, -h->regs[i]); // 2^-M[i]
+        if (h->regs[i] == 0){zeros++;}
+    }
+
+    double est = alpha * m * m / sum;
+
+    if (est <= 2.5 * m && zeros > 0){
+        est = m * log(m / (double)zeros);
+    }
+    // large range correction omitted, only matters near 2^32 with 32 bit hashes
+    // and we're hashing to 64.
+
+    return est;
+}
+
+
+static uint64_t rng_state = 12345;
+
+double next_uniform(){
+    rng_state += 0x9E3779B97F4A7C15ULL;
+    return (mix64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+#define KEYSPACE 20000
+#define STREAM_LEN 200000
+
+int main(){
+    // cubing a uniform value piles most of the stream onto small keys,
+    // which gives us a few heavy hitters and a long tail
+    static uint32_t exact[KEYSPACE];
+
+    CountMin* cm = cm_new_from_error(0.001, 0.01);
+    HLL* hll = hll_new(12);
+
+    for (int i = 0; i < STREAM_LEN; i++){
+        uint64_t key = (uint64_t)(pow(next_uniform(), 3) * KEYSPACE);
+        exact[key]++;
+        cm_add(cm, key, 1);
+        hll_add(hll, key);
+    }
+
+    printf("count-min: width=%zu depth=%zu (%zu bytes)\n", cm->width, cm->depth, cm->width * cm->depth * sizeof(uint32_t));
+    printf("\nkey  exact  estimate\n");
+    for (int k = 0; k < 5; k++){
+        printf("%3d  %5u  %5u\n", k, exact[k], cm_estimate(cm, k));
+    }
+
+    // the one-sided error means this should always come out 0
+    int under = 0;
+    for (int k = 0; k < KEYSPACE; k++){
+        if (cm_estimate(cm, k) < exact[k]){under++;}
+    }
+    printf("underestimates: %d\n", under);
+
+    int distinct = 0;
+    for (int k = 0; k < KEYSPACE; k++){
+        if (exact[k] > 0){distinct++;}
+    }
+    double est = hll_estimate(hll);
+    printf("\ndistinct: exact=%d hll=%.0f (%.2f%% off, %zu bytes)\n",
+           distinct, est, 100.0 * fabs(est - distinct) / distinct, hll->m);
+
+    cm_free(cm);
+    hll_free(hll);
+    return 0;
+}
