@@ -50,6 +50,7 @@ typedef struct {
 } CountMin;
 
 CountMin* cm_new(size_t width, size_t depth){
+    if (!width || !depth || width > SIZE_MAX/depth || width*depth > SIZE_MAX/sizeof(uint32_t)){return NULL;}
     CountMin* cm = malloc(sizeof(CountMin));
     if (cm == NULL){return NULL;}
 
@@ -66,7 +67,11 @@ CountMin* cm_new(size_t width, size_t depth){
 }
 
 CountMin* cm_new_from_error(double eps, double delta){
-    return cm_new((size_t)ceil(2.718281828 / eps), (size_t)ceil(log(1.0 / delta)));
+    if (!(eps > 0 && eps < 1 && delta > 0 && delta < 1)){return NULL;}
+    double w = ceil(2.718281828 / eps);
+    double d = ceil(log(1.0 / delta));
+    if (w >= (double)SIZE_MAX || d >= (double)SIZE_MAX){return NULL;}
+    return cm_new((size_t)w, (size_t)d);
 }
 
 void cm_free(CountMin* cm){
@@ -82,9 +87,11 @@ size_t cm_index(CountMin* cm, uint64_t key, size_t row){
 
 void cm_add(CountMin* cm, uint64_t key, uint32_t amnt){
     for (size_t r = 0; r < cm->depth; r++){
-        cm->table[cm_index(cm, key, r)] += amnt;
+        uint32_t* ptr = &cm->table[cm_index(cm, key, r)];
+        // wraparound would give us an underestimate rather than an overestimate
+        *ptr = amnt > UINT32_MAX-*ptr ? UINT32_MAX : *ptr+amnt;
     }
-    cm->total += amnt;
+    cm->total = amnt > UINT64_MAX-cm->total ? UINT64_MAX : cm->total+amnt;
 }
 
 uint32_t cm_estimate(CountMin* cm, uint64_t key){
