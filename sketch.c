@@ -198,6 +198,28 @@ double hll_estimate(HLL* h){
 }
 
 
+/*
+    We need the same dimensions AND hashes on both maps, as each cell
+    must represent the same subset of keys. We don't need the keys themselves.
+*/
+int cm_merge(CountMin* cm, CountMin* o){
+    if (cm->width != o->width || cm->depth != o->depth){return 0;}
+    for (size_t i=0; i<cm->width*cm->depth; i++){
+        uint32_t amnt = o->table[i];
+        cm->table[i] = amnt > UINT32_MAX-cm->table[i] ? UINT32_MAX : cm->table[i]+amnt;
+    }
+    cm->total = o->total > UINT64_MAX-cm->total ? UINT64_MAX : cm->total+o->total;
+    return 1;
+}
+
+int hll_merge(HLL* h, HLL* o){
+    if (h->p != o->p){return 0;}
+    for (size_t i=0; i<h->m; i++){
+        if (o->regs[i] > h->regs[i]){h->regs[i] = o->regs[i];}
+    }
+    return 1;
+}
+
 static uint64_t rng_state = 12345;
 
 double next_uniform(){
