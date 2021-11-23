@@ -23,6 +23,5 @@ Both need a good hash function, since their guarantees assume keys land uniforml
 
 ### What's not here yet
 
-- Merging. Two HLLs built on separate streams can be combined by taking the max of each register, which is most of the reason people use them. Count-Min can do the same by adding tables.
-- Hashing arbitrary strings, right now keys are integers.
+Counters are capped at their max value now, so technically the lower bound on the estimate is min(actual count, UINT32_MAX). Merging only works on sketches of the same dimensions. For strings we hash the chars first, then use that number as our key.
 - Checking the error against the theoretical bounds over many runs, rather than one.

@@ -220,6 +220,15 @@ int hll_merge(HLL* h, HLL* o){
     return 1;
 }
 
+uint64_t string_key(const char* str){
+    uint64_t h = 14695981039346656037ULL;
+    while (*str){
+        h ^= (unsigned char)*str++;
+        h *= 1099511628211ULL;
+    }
+    return h; // the sketches will mix this again
+}
+
 static uint64_t rng_state = 12345;
 
 double next_uniform(){
@@ -266,6 +275,18 @@ int main(){
     printf("\ndistinct: exact=%d hll=%.0f (%.2f%% off, %zu bytes)\n",
            distinct, est, 100.0 * fabs(est - distinct) / distinct, hll->m);
 
+    CountMin* cm2 = cm_new(cm->width, cm->depth);
+    HLL* h2 = hll_new(hll->p);
+    if (cm2 && h2){
+        uint64_t key = string_key("hello");
+        cm_add(cm2,key,3);
+        hll_add(h2,key);
+        cm_merge(cm,cm2);
+        hll_merge(hll,h2);
+        printf("hello: %u, combined distinct: %.0f\n", cm_estimate(cm,key),hll_estimate(hll));
+    }
+    if (cm2){cm_free(cm2);}
+    if (h2){hll_free(h2);}
     cm_free(cm);
     hll_free(hll);
     return 0;
