@@ -24,4 +24,4 @@ Both need a good hash function, since their guarantees assume keys land uniforml
 ### What's not here yet
 
 Counters are capped at their max value now, so technically the lower bound on the estimate is min(actual count, UINT32_MAX). Merging only works on sketches of the same dimensions. For strings we hash the chars first, then use that number as our key.
-- Checking the error against the theoretical bounds over many runs, rather than one.
+We also try 8 streams of varying lengths and compare the merged tables/registers with the ones from the whole stream. The reported mean error is empirical, not a check of the theoretical probability bound.
