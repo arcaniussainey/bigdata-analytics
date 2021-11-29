@@ -5,7 +5,7 @@ Imagine we have a stream of data that we can't reasonably store, but still want 
 ## Using The Project
 
 ```
-gcc -o sketch sketch.c -lm
+gcc -o sketch sketch.c main.c -lm
 ./sketch
 ```
 
