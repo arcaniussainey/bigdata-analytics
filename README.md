@@ -25,3 +25,17 @@ Both need a good hash function, since their guarantees assume keys land uniforml
 
 Counters are capped at their max value now, so technically the lower bound on the estimate is min(actual count, UINT32_MAX). Merging only works on sketches of the same dimensions. For strings we hash the chars first, then use that number as our key.
 We also try 8 streams of varying lengths and compare the merged tables/registers with the ones from the whole stream. The reported mean error is empirical, not a check of the theoretical probability bound.
+
+
+## Events
+
+We can use the sketches on things other than the ints we're generating in main. For example if we had a bunch of system events coming in, we may be interested in the number of errors per minute, or the number of services actually doing something over that interval. Neither of these requires that we have the original events once we've counted them.
+
+```
+make events
+./events error connect < example.log
+```
+
+Each line is a timestamp in seconds (in increasing order, or equal to the previous one), a service and an event name. The names are tokens rather than entire messages. We don't get any of the logs ourselves, the idea is that we can pipe in a stream of them from something else. The example is made up.
+
+We don't need to have a separate sketch for each interval if we only want to look at the current one. We can just zero the registers/counters once we've output the estimates. The memory being used for these two sketches is 1024*5*4 + 1024 bytes, irrespective of how many events we read. Missing minutes aren't printed. Bad records, including ones older than the last accepted record, aren't included in the count. Also notably the counts are overestimates barring saturation, and the estimates of distinct services could go either way. We don't know which events to query unless we supply their names.
